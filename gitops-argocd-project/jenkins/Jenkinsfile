@@ -1,0 +1,115 @@
+pipeline {
+
+  agent none
+
+  environment {
+    HARBOR_URL     = 'harbor.qmaastech.com'
+    HARBOR_PROJECT = 'qmaas'
+    APP_NAME       = 'demo-app'
+    GITOPS_REPO    = 'http://10.10.10.116/qmaas/gitops-repo.git'
+  }
+
+  stages {
+
+    stage('Checkout') {
+      agent { label 'master' }
+      steps {
+        checkout scm
+        script {
+          env.GIT_SHORT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          env.IMAGE_TAG = "${env.GIT_BRANCH}-build-${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}"
+          env.FULL_IMAGE = "${HARBOR_URL}/${HARBOR_PROJECT}/${APP_NAME}:${env.IMAGE_TAG}"
+        }
+        echo "Image: ${env.FULL_IMAGE}"
+      }
+    }
+
+    stage('Build & Test') {
+      agent {
+        docker {
+          image 'maven:3.9-eclipse-temurin-17-alpine'
+          args '-v $HOME/.m2:/root/.m2'
+        }
+      }
+      steps {
+        sh 'mvn clean package -B'
+        stash name: 'jar-artifact', includes: 'target/*.jar'
+      }
+      post {
+        always { junit 'target/surefire-reports/*.xml' }
+      }
+    }
+
+    stage('Build Docker Image') {
+      agent { label 'master' }
+      steps {
+        unstash 'jar-artifact'
+        sh "docker build -t ${env.FULL_IMAGE} ."
+      }
+    }
+
+    stage('Push to Harbor') {
+      agent { label 'master' }
+      steps {
+        withCredentials([usernamePassword(
+          credentialsId: 'harbor-robot-credentials',
+          usernameVariable: 'HARBOR_USER',
+          passwordVariable: 'HARBOR_PASS'
+        )]) {
+          sh """
+            echo "$HARBOR_PASS" | docker login ${HARBOR_URL} -u "$HARBOR_USER" --password-stdin
+            docker push ${env.FULL_IMAGE}
+            docker logout ${HARBOR_URL}
+          """
+        }
+      }
+    }
+
+    stage('Update GitOps Repo') {
+      agent { label 'master' }
+      steps {
+        withCredentials([usernamePassword(
+          credentialsId: 'gitea-ci-bot-credentials',
+          usernameVariable: 'GIT_USER',
+          passwordVariable: 'GIT_PASS'
+        )]) {
+          sh """
+            rm -rf gitops-temp
+            git clone http://\${GIT_USER}:\${GIT_PASS}@10.10.10.116/qmaas/gitops-repo.git gitops-temp
+            cd gitops-temp
+
+            OVERLAY="dev"
+            if echo "${env.GIT_BRANCH}" | grep -q "^release/"; then
+              OVERLAY="staging"
+            fi
+
+            sed -i "s|newTag:.*|newTag: ${env.IMAGE_TAG}|" manifests/overlays/\${OVERLAY}/kustomization.yaml
+
+            git config user.email "jenkins@qmaastech.com"
+            git config user.name "Jenkins CI Bot"
+            git add .
+            git commit -m "ci: update ${APP_NAME} to ${env.IMAGE_TAG} in \${OVERLAY} [skip ci]"
+            git push origin main
+
+            cd ..
+            rm -rf gitops-temp
+          """
+        }
+      }
+    }
+
+  }
+
+  post {
+    always {
+      sh "docker rmi ${env.FULL_IMAGE} || true"
+    }
+    success {
+      echo "✅ Pipeline complete. ArgoCD will deploy ${env.IMAGE_TAG} shortly."
+    }
+    failure {
+      echo "❌ Pipeline failed."
+    }
+  }
+
+}

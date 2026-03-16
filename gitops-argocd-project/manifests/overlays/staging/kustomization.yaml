@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: staging
+bases:
+  - ../../base
+images:
+  - name: harbor.qmaastech.com/qmaas/demo-app
+    newTag: staging-latest
+patches:
+  - patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+    target:
+      kind: Deployment
+      name: demo-app

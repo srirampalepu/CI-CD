@@ -1,0 +1,18 @@
+# Temp directories
+gitops-temp/
+*.tmp
+
+# Secrets (NEVER commit these)
+*.env
+secrets/
+*-secret.yaml
+*-credentials.yaml
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.iml
